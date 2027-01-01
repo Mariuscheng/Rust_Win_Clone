@@ -1,0 +1,21 @@
+[package]
+name = "winimg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Modern open-source disk imaging and cloning CLI & visual TUI"
+
+[[bin]]
+name = "winimg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+indicatif.workspace = true
+ratatui.workspace = true
+winimg-core = { path = "../core" }
