@@ -1,0 +1,4 @@
+# Statically link the MSVC C Runtime so winimg.exe runs cleanly inside WinPE / WinRE
+# without requiring VCRUNTIME140.dll to be present in the recovery environment.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

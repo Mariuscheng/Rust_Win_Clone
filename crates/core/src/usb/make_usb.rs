@@ -232,25 +232,62 @@ where
             "diskpart",
         )?;
 
-        on_step("5/6 Installing UEFI Bootloader & boot.wim onto WINIMG_BOOT...");
+        on_step("5/6 Installing UEFI Bootloader, Fonts & boot.wim onto WINIMG_BOOT...");
         fs::create_dir_all(boot_vol.join("EFI").join("Boot"))?;
-        fs::create_dir_all(boot_vol.join("EFI").join("Microsoft").join("Boot"))?;
+        fs::create_dir_all(boot_vol.join("EFI").join("Microsoft").join("Boot").join("Fonts"))?;
         fs::create_dir_all(boot_vol.join("Boot"))?;
         fs::create_dir_all(boot_vol.join("sources"))?;
 
         fs::copy(&patched_wim, boot_vol.join("sources").join("boot.wim"))?;
+        let boot_wim_dst = boot_vol.join("sources").join("boot.wim");
+        let _ = Command::new("attrib.exe")
+            .args(["-h", "-s", "-r", &boot_wim_dst.to_string_lossy()])
+            .output();
 
         let win_boot = Path::new(r"C:\Windows\Boot");
         let efi_mgr = win_boot.join("EFI").join("bootmgfw.efi");
-        let boot_sdi = win_boot.join("DVD").join("EFI").join("boot.sdi");
-        if !efi_mgr.exists() || !boot_sdi.exists() {
+        let boot_sdi = [
+            win_boot.join("DVD").join("EFI").join("boot.sdi"),
+            win_boot.join("DVD").join("PCAT").join("boot.sdi"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+
+        let Some(boot_sdi) = boot_sdi else {
             return Err(CoreError::UsbBuilderFailed {
                 step: "copy_uefi_files",
-                detail: "Missing C:\\Windows\\Boot\\EFI\\bootmgfw.efi or boot.sdi",
+                detail: "Missing C:\\Windows\\Boot\\DVD\\EFI\\boot.sdi (and PCAT fallback)",
+            });
+        };
+        if !efi_mgr.exists() {
+            return Err(CoreError::UsbBuilderFailed {
+                step: "copy_uefi_files",
+                detail: "Missing C:\\Windows\\Boot\\EFI\\bootmgfw.efi",
             });
         }
         fs::copy(&efi_mgr, boot_vol.join("EFI").join("Boot").join("bootx64.efi"))?;
         fs::copy(&boot_sdi, boot_vol.join("Boot").join("boot.sdi"))?;
+
+        // Copy UEFI boot fonts if present so boot menus render cleanly.
+        let src_fonts = win_boot.join("Fonts");
+        let dst_fonts = boot_vol
+            .join("EFI")
+            .join("Microsoft")
+            .join("Boot")
+            .join("Fonts");
+        if let Ok(entries) = fs::read_dir(&src_fonts) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf"))
+                    && let Some(name) = path.file_name()
+                {
+                    let _ = fs::copy(&path, dst_fonts.join(name));
+                }
+            }
+        }
 
         // Build clean UEFI BCD store pointing to \sources\boot.wim.
         let bcd_path = boot_vol.join("EFI").join("Microsoft").join("Boot").join("BCD");
@@ -319,6 +356,7 @@ where
             vec!["/store", &bcd_str, "/set", &guid, "detecthal", "yes"],
             vec!["/store", &bcd_str, "/create", "{bootmgr}", "/d", "winimg Boot Manager"],
             vec!["/store", &bcd_str, "/set", "{bootmgr}", "default", &guid],
+            vec!["/store", &bcd_str, "/set", "{bootmgr}", "displayorder", &guid],
             vec!["/store", &bcd_str, "/set", "{bootmgr}", "timeout", "3"],
         ] {
             run_checked("bcdedit.exe", &args, "bcd_configure")?;
@@ -418,7 +456,7 @@ fn locate_windows_winre_wim() -> Option<PathBuf> {
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if let Some(pos) = line.find(r"\\?\GLOBALROOT\") {
-            let dir_part = line[pos..].trim();
+            let dir_part = line[pos..].trim().trim_end_matches('\\');
             let candidate = PathBuf::from(dir_part).join("Winre.wim");
             if candidate.exists() {
                 return Some(candidate);
