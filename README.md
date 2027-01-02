@@ -1,18 +1,20 @@
 # winimg — 現代開源 Rust 磁碟映像與硬碟對拷工具
 
-一款以 Rust 打造的現代化 **Norton Ghost** 替代方案：單一靜態執行檔、支援 **單支 USB 兩階段 Win 11 遷移**（本機內建 WinRE 開機碟 + `WINIMG_DATA` 大容量備份區 + Windows VSS 熱備份）、現代視覺化 TUI 儀表板、多執行緒 `zstd` 壓縮、`blake3` 端到端完整性校驗，以及換上更大容量新 M.2 SSD 時必備的 **Backup GPT 尾端自動修復**。
+一款以 Rust 打造的現代化 **Norton Ghost** 替代方案：單一靜態執行檔（啟用 `+crt-static`，WinPE / WinRE 免 `VCRUNTIME140.dll` 直接執行）、支援 **離線救援開機 USB/SD 卡** 與 **Windows VSS 熱備份**、現代視覺化 `ratatui` TUI 儀表板、多執行緒 `zstd` 壓縮、`blake3` 端到端完整性校驗，以及換上更大容量新 M.2 SSD 時必備的 **Backup GPT 尾端自動修復**。
+
+---
 
 ## 核心特色
 
-- **單支 USB 完整遷移流程（免另載第三方 WinPE / Linux ISO）**：
-  - `winimg make-usb` 直接利用本機 Windows 內建 `Winre.wim`，將 USB 切成 **雙分區**：
-    - `WINIMG_BOOT`（FAT32，UEFI 開機，自動載入驅動並啟動 `winimg.exe`）
-    - `WINIMG_DATA`（NTFS/exFAT，剩餘空間預設存放 `.wimg` 備份檔，突破 4 GiB 單檔限制）
-  - **Windows VSS 熱備份（`--vss` / TUI 自動啟用）**：在正常運作的 Win 11 裡，自動針對 `C:` 建立凍結快照並備份至 USB。
-  - **TUI 自動掃描 USB 映像檔**：開機進入救援環境後，自動列出 USB 裡的 `*.wimg` 清單，免手打路徑。
+- **自建免下載 UEFI 救援開機碟（`winimg make-usb`）**：
+  - 直接利用本機 Windows 內建的 `Winre.wim`，將 USB 隨身碟／SD 讀卡機切成 **雙分區**：
+    - `WINIMG_BOOT`（FAT32，1.5 GiB，UEFI 開機，自動載入儲存驅動並啟動 `winimg.exe`）
+    - `WINIMG_DATA`（NTFS / exFAT，剩餘空間預設存放 `.wimg` 備份檔，突破 FAT32 4 GiB 單檔限制）
+  - **TUI 自動掃描映像檔**：進救援環境後自動列出所有外接磁碟上的 `*.wimg` 清單，免手打路徑。
 - **雙模式串流引擎**：
   - **Disk ↔ Image (`.wimg`)**：4 MiB 分塊多執行緒 `zstd` 壓縮 + 自動跳過全零區塊（Sparse）+ 逐塊與整碟 `BLAKE3` 校驗。
-  - **Disk → Disk 直接對拷**：支援舊碟直接克隆至新 SSD。
+  - **Disk → Disk 直接對拷**：支援舊碟直接克隆至新 SSD（完全不佔映像空間）。
+  - **Windows VSS 熱備份（`--vss`）**：可在運作中的 Windows 11 內透過凍結快照備份 `C:`。
 - **換新 M.2 2280 SATA / NVMe SSD 自動修復與防呆**：
   - **Backup GPT 尾端自動遷移與 CRC32 重算**（從小碟移轉到更大容量新 SSD 時必備）。
   - **邏輯扇區大小（512B / 4096B）一致性防呆**：提前阻擋扇區大小不同導致的 GPT 錯位問題。
@@ -20,51 +22,145 @@
 
 ---
 
-## 推薦實戰流程：Win 11 備份進 USB → 換上新 M.2 2280 SATA SSD 遷移
+## 完整實戰操作說明書（開機碟 + 256GB 備用外接 SSD 遷移指南）
 
-### 步驟 0：編譯 Release 執行檔
-```powershell
-cargo build --release
-# 產出單一執行檔：target\release\winimg.exe
-```
+> **適用情境**：原本筆電（如 Samsung Notebook 7 Spin 256GB）系統已使用約 200+ GB，使用**「開機 USB/SD 卡（開機用）+ 256GB 備用外接 SSD（存 `.wimg` 備份檔）」**將完整 Windows 11 無痛移轉到全新 **M.2 2280 SATA / NVMe SSD**。
 
-### 步驟 1：製作「可開機 + 存放備份」雙分區 USB（以系統管理員執行）
-```powershell
-# 查看你的 USB 隨身碟編號（確認 Bus 顯示 USB，例如 \\.\PhysicalDrive2）
-.\target\release\winimg.exe list
+### 事前準備與檢查（換碟前先在原本筆電確認）
 
-# 先用 --dry-run 預覽分割與 WinRE 注入計畫（不改動 USB）
-.\target\release\winimg.exe make-usb --disk \\.\PhysicalDrive2 --dry-run
+1. **檢查空間與 BitLocker**（在原本 Win 11 開「以系統管理員身分執行」的 PowerShell）：
+   ```powershell
+   # 1. 確認 BitLocker / 裝置加密為 Off（開著加密會讓壓縮率掉到 1.0x，換碟也可能觸發復原金鑰）
+   manage-bde -status
 
-# 確認無誤後正式製作（會清空該 USB 隨身碟！）
-.\target\release\winimg.exe make-usb --disk \\.\PhysicalDrive2
-```
-
-### 步驟 2：在現有 Win 11 裡將系統碟熱備份進 USB
-```powershell
-# 預設自動存到 USB 的 WINIMG_DATA\backups\win11_*.wimg，並自動開啟 Windows VSS 凍結快照
-.\target\release\winimg.exe backup --source \\.\PhysicalDrive0 --vss
-
-# 或直接打開視覺化 TUI（選 Backup 時會自動偵測 USB 與開啟 VSS）
-.\target\release\winimg.exe
-```
-*(建議備份後用 `winimg verify <路徑>` 或在 TUI 選 Verify 確認 USB 裡的 `.wimg` 通過 BLAKE3 校驗。)*
-
-### 步驟 3：裝上新 M.2 2280 SATA SSD → 插 USB 開機還原
-1. 關機，拆下舊系統碟並安裝新的 **M.2 2280 SATA SSD**。
-2. 插上這支 USB 隨身碟，進 BIOS 選擇從 USB UEFI 開機。
-3. 開機後自動進入 **`winimg` 現代視覺化 TUI**：
-   - 選擇 **`USB Image (.wimg) -> New SSD [Migrate]`**。
-   - 用上下鍵直接選擇自動偵測到的 `WINIMG_DATA` 內 Win 11 映像檔。
-   - 選擇目標為新安裝的 **M.2 2280 SATA SSD**，確認 **Auto-Repair Backup GPT Header: ON**。
-   - 輸入目標硬碟 `WIPE-XXXX` 確認碼開始還原。
-4. 完成後拔除 USB，輸入 `wpeutil reboot` 重新開機，即進入原本的 Windows 11！
+   # 2. （選用）暫時關閉休眠檔與執行 TRIM，可節省 8～20 GB 空間並加快備份
+   powercfg -h off
+   Optimize-Volume -DriveLetter C -ReTrim -Verbose
+   ```
+2. **準備 256GB 備用外接 SSD**：
+   - 透過 USB 外接盒插上電腦，確認檔案系統為 **NTFS 或 exFAT**（⚠️ 切勿用 FAT32，單檔超過 4 GB 會失敗）。
+   - 確保可用空間足夠（原 256GB SSD 已用 222 GB 經壓縮後約需 **120～160 GiB**；256GB 外接 SSD 可用約 238 GiB，空間充裕且寫入速度比 SD 卡快 5～10 倍！）。
+   - *(小技巧：如果之前已在 128GB 開機卡留有殘缺的 `.wimg`，請先刪除；並建議將這顆 **256GB 備用外接 SSD** 的磁碟區名稱設為 `BACKUP_SSD` 方便辨識。)*
+3. **全程插電**：備份與還原過程中，筆電務必插著電源變壓器，且不要合上螢幕蓋子。
 
 ---
 
-## 快速安全體驗（完全不碰真實硬碟）
+### 階段一：製作 `winimg` UEFI 開機救援碟（已有開機卡可跳過）
 
-內建虛擬磁碟安全沙盒模式，可在開發機上安全演練完整 TUI 與 CLI 流程：
+> 若你已經做好並驗證過開機卡（內含 `WINIMG_BOOT` + `WINIMG_DATA`），**可以直接跳到階段二，完全不用重做！**
+
+需要重做開機 USB / SD 卡時，在開發機開「**以系統管理員身分執行**」的 PowerShell：
+
+```powershell
+cd C:\Users\mariu\Desktop\window-image
+
+# 1. 編譯靜態單一執行檔（已透過 .cargo/config.toml 啟用 +crt-static）
+cargo build --release
+
+# 2. 列出實體硬碟，記下要做成開機碟的 USB 編號（例如 \\.\PhysicalDrive2）
+.\target\release\winimg.exe list
+
+# 3. 先用 --dry-run 預覽分割與 Winre.wim 偵測結果（不改動磁碟）
+.\target\release\winimg.exe make-usb --disk \\.\PhysicalDrive2 --data-fs exfat --dry-run
+
+# 4. 確認無誤後正式製作（⚠️ 會清空目標 USB！輸入全大寫 YES 確認）
+.\target\release\winimg.exe make-usb --disk \\.\PhysicalDrive2 --data-fs exfat
+```
+
+*(若電腦裝有防毒軟體如 Bitdefender 導致 `diskpart` 出現「存取被拒」，請暫時關閉即時防護 5 分鐘，製作完成後再開啟。)*
+
+---
+
+### 階段二：進離線救援環境，把舊 256GB Win 11 備份到 256GB 備用外接 SSD
+
+1. **插上兩個裝置**：將 **開機卡** 與 **256GB 備用外接 SSD** 同時插到筆電 USB 孔（插上電源線）。
+2. **進入 UEFI 開機選單**：
+   - 開機連按 **`F10`**（Samsung 筆電）選擇你的開機卡開機。
+   - 若看不到 USB 開機項，重開按 **`F2`** 進 BIOS 確認：
+     - `Fast BIOS Mode` → **`Disabled`**
+     - `Secure Boot Control` → **`Disabled`**
+     - `OS Mode Selection` → **`UEFI OS`**（⚠️ 勿選 `CSM OS`）
+     - `TPM 2.0` → 保持 **`Enabled`**（⚠️ 切勿 Clear TPM）
+3. **先確認 256GB 備用外接 SSD 的磁碟機代號（3 秒防呆！）**：
+   - 開機自動進入 `winimg` UI 後，如果不確定 256GB 備用 SSD 被分配到哪個代號（如 `D:`、`E:` 或 `F:`）：
+     - 先按 **`q`** 暫時退回黑色命令列。
+     - 輸入 **`winimg usb-list`**，看哪一個磁碟機代號的剩餘空間是 **`~238 GiB`**（那就是你的 256GB 備用外接 SSD！假設是 **`F:\`**）。
+     - 輸入 **`winimg`** 重新打開視覺化 UI。
+4. **在 `winimg` UI 執行備份**：
+   - **1.Mode**：選 **`Disk -> USB Image (.wimg) [Win 11 Backup]`**，按 `Enter`。
+   - **2.Source**：選筆電內建 **256GB 舊系統碟**（容量約 **`238.47 GiB`**、下方彩色分區條顯示 `[EFI][NTFS/Win][Recovery]`），按 `Enter`。
+   - **3.Target**：按 `Backspace` 把預設路徑改成剛查到的 **256GB 備用 SSD 代號**，例如：
+     ```text
+     F:\backups\win11_backup.wimg
+     ```
+     確認磁碟機代號沒打錯後按 `Enter`。
+   - **4.Diff Preview**：
+     - `Windows VSS Live Snapshot` 保持 **`OFF`**（已在離線環境，無需 VSS）。
+     - `Zstd Compression Level` 維持 **`3`**。
+     - 按 `Enter` 開始備份！（寫入外接 SSD 通常約 **10～20 分鐘**完成）。
+5. **⭐ 拆機前必做：驗證 `.wimg` 100% 完好！**
+   - 備份完成看到 **`✔ Operation Completed Successfully`** 後，按 `Enter` 回主選單。
+   - 選第 4 項 **`Verify Image (.wimg)`** → 用上下鍵選剛存到 256GB 備用 SSD 的 `win11_backup.wimg` → 按 `Enter` 跑完整 `BLAKE3` 驗證。
+   - 確認看到 **`✔ Operation Completed Successfully`** 才安全關機拆機！
+6. **安全關機**：按 `q` 退出 UI，輸入 **`wpeutil shutdown`** 讓筆電完全關機。
+
+---
+
+### 階段三：換上新 M.2 2280 SATA SSD → 還原並開機！
+
+1. 拔掉電源線與所有 USB，拆下舊 256GB SSD，裝上全新 **M.2 2280 SATA SSD**。
+2. 鎖好背蓋、插回電源線，重新插上 **開機卡** 與 **256GB 備用外接 SSD**。
+3. 開機按 **`F10`** 從開機卡開機，自動進入 **`winimg` UI**。
+4. **執行還原**：
+   - **1.Mode**：選 **`USB Image (.wimg) -> New SSD [Migrate]`**，按 `Enter`。
+   - **2.Source**：畫面會自動掃描列出 256GB 備用 SSD 上的 **`win11_backup.wimg`**，用上下鍵選中它按 `Enter`（可確認來源容量 238.47 GiB 與分區表）。
+   - **3.Target**：選新裝上的 **M.2 2280 SATA SSD**（顯示 `Uninitialized` 空白碟），按 `Enter`。
+   - **4.Diff Preview**：
+     - 確認 **`[G] Auto-Repair Backup GPT Header: ON`**（自動將備份 GPT 標頭修復至新 SSD 尾端！）。
+     - 確認 **`Checks: Capacity OK | Sector Size Match OK`**，按 `Enter`。
+   - **5.Safety Confirm**：依紅框提示輸入目標硬碟專屬確認碼 **`WIPE-XXXX`** 後按 `Enter` 開始還原。
+5. **完成重開機**：
+   - 看到 **`✔ Operation Completed Successfully`** 且 **`GPT Tail Repair: Repaired & relocated Backup GPT to SSD tail`**。
+   - 按 `q` 退出 UI，**拔除開機卡與 256GB 備用外接 SSD**。
+   - 輸入 **`wpeutil reboot`** 重新開機，即直接進入原本完整的 Windows 11！
+
+---
+
+### 階段四：進新 SSD 的 Windows 11 後收尾
+
+1. **延伸新 SSD 多出來的空間**：
+   - 右鍵點「開始」→ **磁碟管理** → 可以看到新 M.2 SSD 右側有「未配置」空間。
+   - 若右邊緊鄰著 `C:`，可直接右鍵 `C:` 選「延伸磁碟區」；若中間隔著 `Windows Recovery` 修復磁區，也可直接在未配置空間「新增簡單磁碟區」當作 `D:` 資料槽（或用分區工具將 Recovery 移到尾端後延伸 `C:`）。
+2. **還原設定（選用）**：
+   - 若事前有關閉休眠檔，開系統管理員 PowerShell 執行 `powercfg -h on` 開回。
+   - 若事前在 BIOS 暫時關閉了 `Secure Boot Control`，可重開進 BIOS 重新改回 `Enabled`。
+
+---
+
+## 替代方案：若備有 M.2 USB 外接盒，直接對拷（Disk → Disk）
+
+若買新 M.2 時同時有 USB-M.2 外接盒，連備份檔都不用做：
+1. 將新 M.2 裝進外接盒插上筆電，插上開機卡按 `F10` 進 `winimg` UI。
+2. 選 **`Disk -> Disk Direct Clone`** → 來源選舊 256GB SSD → 目標選外接盒裡的新 M.2 → 保持 `GPT Repair: ON` → 輸入 `WIPE-XXXX` 直接對拷（約 10 分鐘）。
+3. 關機把新 M.2 裝進筆電即可開機。
+
+---
+
+## WinRE 救援環境常用指令速查與排錯（FAQ）
+
+| 情境 / 問題 | 處理方式 |
+| :--- | :--- |
+| **進救援環境後退出 UI 想重開** | 在命令列輸入 `winimg` |
+| **查看所有外接硬碟代號與剩餘容量** | 按 `q` 退回命令列，輸入 `winimg usb-list` 或 `winimg list` |
+| **在 WinRE 正常關機 / 重開機** | 關機：`wpeutil shutdown` ／ 重開：`wpeutil reboot` |
+| **`make-usb` 出現 `Diskpart: 存取被拒`** | 1. 檢查 SD 卡側邊 **LOCK** 防寫開關是否解鎖<br>2. 暫時停用防毒軟體（如 **Bitdefender** 即時/勒索防護）與關閉檔案總管視窗後重試 |
+| **`make-usb` 出現 `Aborted by user`** | 確認提示必須輸入 **全大寫 `YES`**（或指令加上 `--yes`） |
+| **備份中途報 `空間不足 (os error 112)`** | 目標碟空間不足以容納壓縮後映像檔；原系統碟為純唯讀毫髮無傷，刪除失敗殘檔並改存至更大空間的外接碟即可 |
+| **檢查 `boot.wim` 找不到檔案** | Windows 原始 `Winre.wim` 帶隱藏系統屬性，PowerShell 需加 `-Force`：`Get-ChildItem -Force Y:\sources\boot.wim` |
+
+---
+
+## 快速安全體驗（開發機虛擬碟沙盒，完全不碰真實硬碟）
 
 ```powershell
 # 啟動安全示範 TUI（自動建立 32 MiB GPT 虛擬系統碟 + 64 MiB 空白 M.2 虛擬碟）
@@ -76,12 +172,10 @@ cargo run -- usb-list
 
 ---
 
-## Workspace 結構
+## Workspace 結構與開發指令
 
 - `crates/core`（`winimg-core`）：零 UI 依賴的核心引擎（`device`、`overlay`、`vss`、`partition`、`format`、`engine`、`usb`、`error`、`types`）。
 - `crates/cli`（`winimg`）：`clap` CLI 指令列與 `ratatui` 視覺化 TUI 介面。
-
-## 開發指令
 
 ```powershell
 cargo check
