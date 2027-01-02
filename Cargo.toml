@@ -10,7 +10,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["winimg contributors"]
-repository = "https://github.com/example/winimg"
+repository = "https://github.com/Mariuscheng/Rust_Win_Clone"
 
 [workspace.dependencies]
 anyhow = "1.0"
