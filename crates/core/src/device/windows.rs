@@ -7,15 +7,16 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, SetFilePointerEx, WriteFile, FILE_BEGIN,
-    FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, ReadFile,
+    SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME,
-    FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_UPDATE_PROPERTIES,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    VOLUME_DISK_EXTENTS,
+    FSCTL_LOCK_VOLUME, IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
 };
 
 // CTL_CODE('V' (0x56), 0, METHOD_BUFFERED (0), FILE_ANY_ACCESS (0))
@@ -91,6 +92,34 @@ impl WindowsPhysicalDisk {
                 return Err(e);
             }
         };
+
+        // Clear any pre-existing partition table in the Windows storage stack so hidden
+        // volumes (EFI / Recovery without drive letters) cannot reject raw WriteFile with
+        // ERROR_ACCESS_DENIED (OS code 5).
+        let mut returned: u32 = 0;
+        // SAFETY: `handle` is a valid read-write physical disk handle; these IOCTLs take no buffers.
+        unsafe {
+            let _ = DeviceIoControl(
+                handle,
+                IOCTL_DISK_DELETE_DRIVE_LAYOUT,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            );
+            let _ = DeviceIoControl(
+                handle,
+                IOCTL_DISK_UPDATE_PROPERTIES,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            );
+        }
 
         Ok(Self {
             handle,
@@ -316,8 +345,39 @@ fn detect_system_disk_number() -> Option<u32> {
 
 fn lock_and_dismount_volumes_on_disk(target_disk: u32) -> Vec<HANDLE> {
     let mut locked = Vec::new();
+    let mut volume_paths: Vec<String> = Vec::new();
+
+    // 1. Enumerate ALL Windows volumes via FindFirstVolumeW/FindNextVolumeW — this catches
+    // hidden partitions without drive letters (such as EFI System Partition & Recovery)!
+    let mut name_buf = [0u16; 1024];
+    // SAFETY: `name_buf` is valid writable storage of length `name_buf.len()`.
+    let find_h = unsafe { FindFirstVolumeW(name_buf.as_mut_ptr(), name_buf.len() as u32) };
+    if find_h != INVALID_HANDLE_VALUE && !find_h.is_null() {
+        loop {
+            let len = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+            let vol = String::from_utf16_lossy(&name_buf[..len]);
+            let trimmed = vol.trim_end_matches('\\').to_string();
+            if !trimmed.is_empty() {
+                volume_paths.push(trimmed);
+            }
+            // SAFETY: `find_h` is a valid volume search handle and `name_buf` is valid.
+            let more = unsafe { FindNextVolumeW(find_h, name_buf.as_mut_ptr(), name_buf.len() as u32) };
+            if more == 0 {
+                break;
+            }
+        }
+        // SAFETY: `find_h` was opened by `FindFirstVolumeW`.
+        unsafe {
+            FindVolumeClose(find_h);
+        }
+    }
+
+    // 2. Also probe A:..Z: as a fallback in case any drive letter was not listed above.
     for letter in b'A'..=b'Z' {
-        let vol_path = format!(r"\\.\{}:", letter as char);
+        volume_paths.push(format!(r"\\.\{}:", letter as char));
+    }
+
+    for vol_path in volume_paths {
         let Ok(probe_h) = open_win32_handle(Path::new(&vol_path), 0, 0) else {
             continue;
         };
@@ -329,7 +389,8 @@ fn lock_and_dismount_volumes_on_disk(target_disk: u32) -> Vec<HANDLE> {
         if disk_num != Some(target_disk) {
             continue;
         }
-        if let Ok(vol_h) = open_win32_handle(Path::new(&vol_path), GENERIC_READ | GENERIC_WRITE, 0)
+        if let Ok(vol_h) =
+            open_win32_handle(Path::new(&vol_path), GENERIC_READ | GENERIC_WRITE, 0)
         {
             let mut returned: u32 = 0;
             // SAFETY: Standard Win32 volume lock & dismount IOCTLs require no buffers.
