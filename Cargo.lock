@@ -1297,6 +1297,7 @@ dependencies = [
  "crossterm",
  "indicatif",
  "ratatui",
+ "windows-sys 0.59.0",
  "winimg-core",
 ]
 

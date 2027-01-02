@@ -93,8 +93,8 @@ pub fn build_start_winimg_cmd() -> String {
      title winimg Rescue Environment\r\n\
      echo Initializing storage & USB drivers (wpeinit)...\r\n\
      wpeinit\r\n\
-     echo Launching winimg TUI...\r\n\
-     %SYSTEMROOT%\\System32\\winimg.exe\r\n\
+     echo Launching winimg TUI (Full Screen)...\r\n\
+     %SYSTEMROOT%\\System32\\winimg.exe tui --fullscreen\r\n\
      echo.\r\n\
      echo Exited winimg. You are in the WinRE recovery command prompt.\r\n\
      echo Type 'winimg' to re-launch, or 'wpeutil reboot' to reboot.\r\n"

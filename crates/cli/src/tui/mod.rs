@@ -40,6 +40,15 @@ use winimg_core::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuChoice {
+    BackupToImage,
+    RestoreFromImage,
+    CloneDiskToDisk,
+    VerifyImage,
+    ManageImages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     SelectMode,
     SelectSource,
@@ -48,13 +57,14 @@ enum Step {
     ConfirmWipe,
     Running,
     Finished,
+    ManageImages,
 }
 
 impl Step {
     fn index(self) -> usize {
         match self {
             Self::SelectMode => 0,
-            Self::SelectSource => 1,
+            Self::SelectSource | Self::ManageImages => 1,
             Self::SelectTarget => 2,
             Self::PreviewDiff => 3,
             Self::ConfirmWipe => 4,
@@ -67,6 +77,12 @@ impl Step {
 enum WorkerMsg {
     Progress(ProgressSnapshot),
     Done(std::result::Result<OperationReport, String>),
+}
+
+#[derive(Debug, Clone)]
+struct PendingDelete {
+    path: PathBuf,
+    size_bytes: u64,
 }
 
 struct App {
@@ -92,7 +108,10 @@ struct App {
     zstd_level: i32,
 
     confirm_input: String,
+    pending_delete: Option<PendingDelete>,
+    confirm_cancel_running: bool,
     status_error: Option<String>,
+    status_notice: Option<String>,
 
     progress: ProgressSnapshot,
     speed_history_mbps: Vec<u64>,
@@ -104,26 +123,31 @@ struct App {
     should_quit: bool,
 }
 
-const MODES: [(OperationKind, &str, &str); 4] = [
+const MODES: [(MenuChoice, &str, &str); 5] = [
     (
-        OperationKind::BackupToImage,
+        MenuChoice::BackupToImage,
         "Disk -> USB Image (.wimg) [Win 11 Backup]",
-        "Back up your OS drive into a compressed + BLAKE3-verified .wimg stored on USB",
+        "Back up your OS drive into a compressed + BLAKE3-verified .wimg stored on USB/SSD",
     ),
     (
-        OperationKind::RestoreFromImage,
+        MenuChoice::RestoreFromImage,
         "USB Image (.wimg) -> New SSD [Migrate]",
-        "Restore a verified .wimg backup from USB onto your new M.2 2280 SATA/NVMe SSD",
+        "Restore a verified .wimg backup onto your new M.2 2280 SATA/NVMe SSD",
     ),
     (
-        OperationKind::CloneDiskToDisk,
+        MenuChoice::CloneDiskToDisk,
         "Disk -> Disk Direct Clone",
         "Clone your old OS drive straight to a new SSD (with automatic GPT tail repair)",
     ),
     (
-        OperationKind::VerifyImage,
+        MenuChoice::VerifyImage,
         "Verify Image (.wimg)",
         "Verify every chunk & whole-disk BLAKE3 checksum of an existing .wimg file",
+    ),
+    (
+        MenuChoice::ManageImages,
+        "Manage / Delete .wimg Backups",
+        "View and delete unwanted or incomplete .wimg backup files to free USB/SSD space",
     ),
 ];
 
@@ -152,7 +176,10 @@ impl App {
             use_vss: false,
             zstd_level: 3,
             confirm_input: String::new(),
+            pending_delete: None,
+            confirm_cancel_running: false,
             status_error: None,
+            status_notice: None,
             progress: ProgressSnapshot::default(),
             speed_history_mbps: Vec::with_capacity(120),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -183,7 +210,7 @@ impl App {
         self.default_usb_volume = usb_vol;
         self.discovered_images = discover_wimg_files(self.mock_dir.as_deref());
         if self.discovered_img_idx >= self.discovered_images.len() {
-            self.discovered_img_idx = 0;
+            self.discovered_img_idx = self.discovered_images.len().saturating_sub(1);
         }
     }
 
@@ -211,6 +238,7 @@ impl App {
                                 self.final_error = Some(e);
                             }
                         }
+                        self.confirm_cancel_running = false;
                         self.step = Step::Finished;
                         finished = true;
                     }
@@ -225,11 +253,47 @@ impl App {
 
     fn handle_key(&mut self, code: KeyCode) {
         self.status_error = None;
+        self.status_notice = None;
+
+        // Handle modal delete confirmation first if open.
+        if let Some(target) = self.pending_delete.clone() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_delete = None;
+                    match fs::remove_file(&target.path) {
+                        Ok(()) => {
+                            self.status_notice = Some(format!(
+                                "Deleted {} (freed {})",
+                                target.path.display(),
+                                format_bytes(target.size_bytes)
+                            ));
+                            self.reload_environment();
+                            if let Some(img) = self.discovered_images.get(self.discovered_img_idx) {
+                                self.image_path_input = img.path.to_string_lossy().to_string();
+                            }
+                        }
+                        Err(e) => {
+                            self.status_error =
+                                Some(format!("Failed to delete {}: {e}", target.path.display()));
+                        }
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.pending_delete = None;
+                    self.status_notice = Some("Delete cancelled.".into());
+                }
+                _ => {}
+            }
+            return;
+        }
 
         match self.step {
             Step::SelectMode => match code {
                 KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-                KeyCode::Char('r') => self.reload_environment(),
+                KeyCode::Char('r') => {
+                    self.reload_environment();
+                    self.status_notice = Some("Disks and USB storage refreshed.".into());
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.mode_idx = self.mode_idx.saturating_sub(1);
                 }
@@ -239,25 +303,61 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    self.mode = MODES[self.mode_idx].0;
                     self.reload_environment();
-                    match self.mode {
-                        OperationKind::RestoreFromImage | OperationKind::VerifyImage => {
-                            self.manual_image_path_mode = self.discovered_images.is_empty();
-                            if let Some(first) = self.discovered_images.first() {
-                                self.image_path_input =
-                                    first.path.to_string_lossy().to_string();
-                            }
-                        }
-                        OperationKind::BackupToImage => {
+                    match MODES[self.mode_idx].0 {
+                        MenuChoice::BackupToImage => {
+                            self.mode = OperationKind::BackupToImage;
                             let (default_path, usb_vol) =
                                 build_default_backup_path(self.mock_dir.as_deref());
                             self.image_path_input = default_path;
                             self.default_usb_volume = usb_vol;
+                            self.step = Step::SelectSource;
                         }
-                        OperationKind::CloneDiskToDisk => {}
+                        MenuChoice::RestoreFromImage => {
+                            self.mode = OperationKind::RestoreFromImage;
+                            self.manual_image_path_mode = self.discovered_images.is_empty();
+                            if let Some(first) = self.discovered_images.first() {
+                                self.image_path_input = first.path.to_string_lossy().to_string();
+                            }
+                            self.step = Step::SelectSource;
+                        }
+                        MenuChoice::CloneDiskToDisk => {
+                            self.mode = OperationKind::CloneDiskToDisk;
+                            self.step = Step::SelectSource;
+                        }
+                        MenuChoice::VerifyImage => {
+                            self.mode = OperationKind::VerifyImage;
+                            self.manual_image_path_mode = self.discovered_images.is_empty();
+                            if let Some(first) = self.discovered_images.first() {
+                                self.image_path_input = first.path.to_string_lossy().to_string();
+                            }
+                            self.step = Step::SelectSource;
+                        }
+                        MenuChoice::ManageImages => {
+                            self.discovered_img_idx = 0;
+                            self.step = Step::ManageImages;
+                        }
                     }
-                    self.step = Step::SelectSource;
+                }
+                _ => {}
+            },
+
+            Step::ManageImages => match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.step = Step::SelectMode,
+                KeyCode::Char('r') => {
+                    self.reload_environment();
+                    self.status_notice = Some("Rescanned USB & disks for .wimg backups.".into());
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.discovered_img_idx = self.discovered_img_idx.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.discovered_img_idx + 1 < self.discovered_images.len() {
+                        self.discovered_img_idx += 1;
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    self.request_delete_selected_image();
                 }
                 _ => {}
             },
@@ -276,7 +376,6 @@ impl App {
                     }
                     KeyCode::Enter => {
                         if let Some(src) = self.disks.get(self.source_disk_idx) {
-                            // Auto-enable Windows VSS when backing up/cloning the active OS disk.
                             self.use_vss = cfg!(windows) && src.is_system_disk && !src.is_mock;
                             if self.mode == OperationKind::CloneDiskToDisk
                                 && self.target_disk_idx == self.source_disk_idx
@@ -319,6 +418,9 @@ impl App {
                             KeyCode::Char('r') => self.reload_environment(),
                             KeyCode::Char('e') => {
                                 self.manual_image_path_mode = true;
+                            }
+                            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                                self.request_delete_selected_image();
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 self.discovered_img_idx =
@@ -467,16 +569,41 @@ impl App {
                 _ => {}
             },
 
-            Step::Running => match code {
-                KeyCode::Esc | KeyCode::Char('c') => {
-                    self.cancel_flag.store(true, Ordering::Relaxed);
-                    self.status_error = Some("Cancelling after current chunk...".into());
+            Step::Running => {
+                // Two-step cancel guard so bumping Esc/c by mistake never aborts a long backup.
+                if self.confirm_cancel_running {
+                    match code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            self.confirm_cancel_running = false;
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                            self.status_error = Some("Cancelling after current chunk...".into());
+                        }
+                        _ => {
+                            self.confirm_cancel_running = false;
+                            self.status_notice = Some("Continuing transfer...".into());
+                        }
+                    }
+                } else if matches!(code, KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C')) {
+                    self.confirm_cancel_running = true;
                 }
-                _ => {}
-            },
+            }
 
             Step::Finished => match code {
                 KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if self.mode == OperationKind::BackupToImage && self.final_error.is_some() {
+                        let p = PathBuf::from(self.image_path_input.trim());
+                        if let Ok(meta) = fs::metadata(&p) {
+                            self.pending_delete = Some(PendingDelete {
+                                path: p,
+                                size_bytes: meta.len(),
+                            });
+                        } else {
+                            self.status_notice =
+                                Some("Incomplete .wimg file already deleted or not present.".into());
+                        }
+                    }
+                }
                 KeyCode::Enter | KeyCode::Esc => {
                     self.final_report = None;
                     self.final_error = None;
@@ -484,6 +611,17 @@ impl App {
                 }
                 _ => {}
             },
+        }
+    }
+
+    fn request_delete_selected_image(&mut self) {
+        if let Some(img) = self.discovered_images.get(self.discovered_img_idx) {
+            self.pending_delete = Some(PendingDelete {
+                path: img.path.clone(),
+                size_bytes: img.file_size_bytes,
+            });
+        } else {
+            self.status_error = Some("No .wimg image selected to delete.".into());
         }
     }
 
@@ -499,7 +637,9 @@ impl App {
                 }
             }
             Err(e) => {
-                self.status_error = Some(format!("Cannot inspect .wimg: {e}"));
+                self.status_error = Some(format!(
+                    "Cannot inspect .wimg (may be incomplete — press [d] to delete): {e}"
+                ));
             }
         }
     }
@@ -557,6 +697,7 @@ impl App {
 
     fn start_operation(&mut self) {
         self.step = Step::Running;
+        self.confirm_cancel_running = false;
         self.progress = ProgressSnapshot::default();
         self.speed_history_mbps.clear();
         self.final_report = None;
@@ -645,7 +786,11 @@ impl App {
     }
 }
 
-pub fn run_tui(mut mock_dir: Option<PathBuf>, demo: bool) -> Result<()> {
+pub fn run_tui(mut mock_dir: Option<PathBuf>, demo: bool, fullscreen: bool) -> Result<()> {
+    if fullscreen || is_winpe_environment() {
+        enter_fullscreen_console();
+    }
+
     let disks = if demo {
         let dir = mock_dir.unwrap_or_else(|| PathBuf::from("demo_disks"));
         mock_dir = Some(dir.clone());
@@ -668,6 +813,67 @@ pub fn run_tui(mut mock_dir: Option<PathBuf>, demo: bool) -> Result<()> {
     terminal.show_cursor()?;
 
     run_res
+}
+
+fn is_winpe_environment() -> bool {
+    #[cfg(windows)]
+    {
+        if Path::new(r"X:\Windows\System32\wpeinit.exe").exists() {
+            return true;
+        }
+        std::env::var("SystemDrive")
+            .map(|d| d.eq_ignore_ascii_case("X:"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Switches the Windows console window to true full-screen (or maximized) and expands the
+/// console screen buffer to match the full display area — ideal when booting into WinRE.
+fn enter_fullscreen_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleScreenBufferInfo, GetConsoleWindow, GetStdHandle, SetConsoleDisplayMode,
+            SetConsoleScreenBufferSize, CONSOLE_FULLSCREEN_MODE, CONSOLE_SCREEN_BUFFER_INFO, COORD,
+            STD_OUTPUT_HANDLE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
+
+        // SAFETY: Standard Win32 console APIs; invalid handles are checked before use.
+        unsafe {
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut new_dims = COORD { X: 0, Y: 0 };
+            let fs_ok = if !h_out.is_null() && h_out != INVALID_HANDLE_VALUE {
+                SetConsoleDisplayMode(h_out, CONSOLE_FULLSCREEN_MODE, &mut new_dims) != 0
+            } else {
+                false
+            };
+
+            if !fs_ok {
+                let hwnd = GetConsoleWindow();
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+
+            // Match buffer size to visible maximized window so ratatui fills 100% with no scrollbars.
+            if !h_out.is_null() && h_out != INVALID_HANDLE_VALUE {
+                let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+                if GetConsoleScreenBufferInfo(h_out, &mut info) != 0 {
+                    let cols = info.srWindow.Right - info.srWindow.Left + 1;
+                    let rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+                    if cols > 0 && rows > 0 {
+                        let _ = SetConsoleScreenBufferSize(h_out, COORD { X: cols, Y: rows });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn run_event_loop(
@@ -702,6 +908,7 @@ fn draw_ui(f: &mut Frame, app: &App) {
 
     match app.step {
         Step::SelectMode => draw_select_mode(f, root[1], app),
+        Step::ManageImages => draw_manage_images(f, root[1], app),
         Step::SelectSource => draw_select_source(f, root[1], app),
         Step::SelectTarget => draw_select_target(f, root[1], app),
         Step::PreviewDiff => draw_preview_diff(f, root[1], app),
@@ -709,8 +916,17 @@ fn draw_ui(f: &mut Frame, app: &App) {
             draw_preview_diff(f, root[1], app);
             draw_confirm_modal(f, f.area(), app);
         }
-        Step::Running => draw_running_dashboard(f, root[1], app),
+        Step::Running => {
+            draw_running_dashboard(f, root[1], app);
+            if app.confirm_cancel_running {
+                draw_cancel_confirm_modal(f, f.area());
+            }
+        }
         Step::Finished => draw_finished_report(f, root[1], app),
+    }
+
+    if let Some(target) = &app.pending_delete {
+        draw_delete_confirm_modal(f, f.area(), target);
     }
 
     draw_footer(f, root[2], app);
@@ -788,12 +1004,15 @@ fn draw_select_mode(f: &mut Frame, area: Rect, app: &App) {
     let items: Vec<ListItem> = MODES
         .iter()
         .enumerate()
-        .map(|(i, (_, title, desc))| {
+        .map(|(i, (choice, title, desc))| {
             let marker = if i == app.mode_idx { "▶ " } else { "  " };
+            let accent = if *choice == MenuChoice::ManageImages {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            };
             let title_style = if i == app.mode_idx {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(accent).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -827,6 +1046,16 @@ fn draw_select_mode(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+fn draw_manage_images(f: &mut Frame, area: Rect, app: &App) {
+    draw_image_picker_panel(
+        f,
+        area,
+        app,
+        " Manage / Delete .wimg Backups ([d / Del] Delete Selected, [r] Rescan, [Esc] Back) ",
+        Color::Yellow,
+    );
+}
+
 fn draw_select_source(f: &mut Frame, area: Rect, app: &App) {
     match app.mode {
         OperationKind::CloneDiskToDisk | OperationKind::BackupToImage => {
@@ -850,60 +1079,86 @@ fn draw_select_source(f: &mut Frame, area: Rect, app: &App) {
                     None,
                 );
             } else {
-                draw_image_picker_panel(f, area, app);
+                draw_image_picker_panel(
+                    f,
+                    area,
+                    app,
+                    " Step 2: Select .wimg Backup ([d] Delete Image, [e] Type Path, [r] Rescan) ",
+                    Color::Cyan,
+                );
             }
         }
     }
 }
 
-fn draw_image_picker_panel(f: &mut Frame, area: Rect, app: &App) {
-    let items: Vec<ListItem> = app
-        .discovered_images
-        .iter()
-        .enumerate()
-        .map(|(i, img)| {
-            let sel = i == app.discovered_img_idx;
-            let marker = if sel { "▶ " } else { "  " };
-            let badge = if img.is_from_winimg_data {
-                ("[WINIMG_DATA USB]", Color::Green)
-            } else if img.is_from_usb {
-                ("[USB]", Color::Yellow)
-            } else {
-                ("[LOCAL]", Color::DarkGray)
-            };
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        marker,
-                        Style::default()
-                            .fg(if sel { Color::Cyan } else { Color::White })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{} ", badge.0),
-                        Style::default().fg(badge.1).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        img.path.display().to_string(),
-                        Style::default()
-                            .fg(if sel { Color::Cyan } else { Color::White })
-                            .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
-                    ),
-                    Span::styled(
-                        format!("  ({})", format_bytes(img.file_size_bytes)),
-                        Style::default().fg(Color::Green),
-                    ),
-                ]),
-                Line::from(""),
-            ])
-        })
-        .collect();
+fn draw_image_picker_panel(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    title: &str,
+    border_color: Color,
+) {
+    let items: Vec<ListItem> = if app.discovered_images.is_empty() {
+        vec![ListItem::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " No .wimg backup files found on USB / mounted drives.",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(" Press [r] to rescan after plugging in a USB/SSD, or [Esc] to go back."),
+        ])]
+    } else {
+        app.discovered_images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let sel = i == app.discovered_img_idx;
+                let marker = if sel { "▶ " } else { "  " };
+                let badge = if img.is_from_winimg_data {
+                    ("[WINIMG_DATA]", Color::Green)
+                } else if img.is_from_usb {
+                    ("[USB]", Color::Yellow)
+                } else {
+                    ("[DISK]", Color::DarkGray)
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            marker,
+                            Style::default()
+                                .fg(if sel { Color::Cyan } else { Color::White })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{} ", badge.0),
+                            Style::default().fg(badge.1).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            img.path.display().to_string(),
+                            Style::default()
+                                .fg(if sel { Color::Cyan } else { Color::White })
+                                .add_modifier(if sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!("  ({})", format_bytes(img.file_size_bytes)),
+                            Style::default().fg(Color::Green),
+                        ),
+                    ]),
+                    Line::from(""),
+                ])
+            })
+            .collect()
+    };
 
     let list = List::new(items).block(
         Block::default()
-            .title(" Step 2: Select .wimg Backup from USB / Disk ([e] Type Custom Path, [r] Rescan) ")
+            .title(title)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(border_color)),
     );
     f.render_widget(list, area);
 }
@@ -920,7 +1175,7 @@ fn draw_select_target(f: &mut Frame, area: Rect, app: &App) {
                 area,
                 " Step 3: Output .wimg Backup Path (Default: USB Drive) ",
                 &app.image_path_input,
-                "Press Enter to save to the default USB path, or edit the path directly.",
+                "Press Enter to save to the default USB path, or edit the drive letter / path directly.",
                 usb_banner.as_deref(),
             );
         }
@@ -1030,7 +1285,7 @@ fn draw_disk_inventory_panel(
     title: &str,
 ) {
     let inner_width = area.width.saturating_sub(6) as usize;
-    let bar_width = inner_width.clamp(20, 64);
+    let bar_width = inner_width.clamp(20, 80);
 
     let items: Vec<ListItem> = if disks.is_empty() {
         vec![ListItem::new(vec![
@@ -1326,7 +1581,7 @@ fn draw_preview_diff(f: &mut Frame, area: Rect, app: &App) {
             }
         }
         OperationKind::BackupToImage => (
-            " OUTPUT IMAGE (.wimg on USB) ",
+            " OUTPUT IMAGE (.wimg) ",
             Color::Green,
             vec![
                 Line::from(Span::styled(
@@ -1457,6 +1712,88 @@ fn draw_confirm_modal(f: &mut Frame, area: Rect, app: &App) {
                 .title(" SAFETY CONFIRMATION GATE ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(modal, popup);
+}
+
+fn draw_delete_confirm_modal(f: &mut Frame, area: Rect, target: &PendingDelete) {
+    let popup = centered_rect(62, 34, area);
+    f.render_widget(Clear, popup);
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "DELETE BACKUP IMAGE FILE?",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!("File: {}", target.path.display())),
+        Line::from(format!("Size: {}", format_bytes(target.size_bytes))),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " [Y] Confirm Delete ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("    "),
+            Span::styled(
+                " [N / Esc] Cancel ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ]),
+    ];
+
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" CONFIRM DELETE .wimg ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(modal, popup);
+}
+
+fn draw_cancel_confirm_modal(f: &mut Frame, area: Rect) {
+    let popup = centered_rect(56, 28, area);
+    f.render_widget(Clear, popup);
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Abort current transfer?",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("An incomplete backup file will need to be restarted."),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " [Y] Yes, Cancel Transfer ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("    "),
+            Span::styled(
+                " [Any other key] Keep Running ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
+        ]),
+    ];
+
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" CONFIRM CANCEL ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
@@ -1603,20 +1940,39 @@ fn draw_finished_report(f: &mut Frame, area: Rect, app: &App) {
             .final_error
             .as_deref()
             .unwrap_or("Unknown error occurred");
-        (
-            " Operation Failed ",
-            Color::Red,
-            vec![
-                Line::from(Span::styled(
-                    "✖ Operation did not complete:",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(err_msg, Style::default().fg(Color::LightRed))),
-                Line::from(""),
-                Line::from("Press [Enter] to return to main menu, or [q] to quit."),
-            ],
-        )
+        let mut l = vec![
+            Line::from(Span::styled(
+                "✖ Operation did not complete:",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(err_msg, Style::default().fg(Color::LightRed))),
+            Line::from(""),
+        ];
+        if app.mode == OperationKind::BackupToImage {
+            let p = PathBuf::from(app.image_path_input.trim());
+            if let Ok(meta) = fs::metadata(&p) {
+                l.push(Line::from(Span::styled(
+                    format!(
+                        "Incomplete backup file left on disk: {} ({})",
+                        p.display(),
+                        format_bytes(meta.len())
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+                l.push(Line::from(Span::styled(
+                    "Press [d] to DELETE this incomplete .wimg file immediately and free space.",
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                l.push(Line::from(""));
+            }
+        }
+        l.push(Line::from(
+            "Press [Enter] to return to main menu, or [q] to quit.",
+        ));
+        (" Operation Failed / Cancelled ", Color::Red, l)
     };
 
     f.render_widget(
@@ -1638,14 +1994,24 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             format!(" ⚠ {err}"),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ))
+    } else if let Some(notice) = &app.status_notice {
+        Line::from(Span::styled(
+            format!(" ✔ {notice}"),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ))
     } else {
         let help = match app.step {
             Step::SelectMode => " [↑/↓] Select Mode  [Enter] Next  [r] Refresh Disks/USB  [q] Quit",
+            Step::ManageImages => {
+                " [↑/↓] Select .wimg  [d / Del] Delete Image  [r] Rescan  [Esc] Back"
+            }
             Step::SelectSource => match app.mode {
                 OperationKind::RestoreFromImage | OperationKind::VerifyImage
                     if !app.manual_image_path_mode =>
                 {
-                    " [↑/↓] Choose USB Backup  [e] Type Custom Path  [r] Rescan  [Enter] Inspect  [Esc] Back"
+                    " [↑/↓] Choose Backup  [d] Delete Image  [e] Type Path  [r] Rescan  [Enter] Inspect  [Esc] Back"
                 }
                 _ => " [↑/↓ or Type] Choose Source  [Enter] Next  [Esc] Back",
             },
@@ -1654,8 +2020,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 " [V] Toggle VSS  [G] Toggle GPT Repair  [U] Toggle New GUID  [Enter] Continue  [Esc] Back"
             }
             Step::ConfirmWipe => " Type exact WIPE code  [Enter] Start  [Esc] Cancel",
-            Step::Running => " [Esc / c] Cancel Operation",
-            Step::Finished => " [Enter] Main Menu  [q] Quit",
+            Step::Running => " [Esc / c] Request Cancel (asks for confirmation before aborting)",
+            Step::Finished => {
+                if app.mode == OperationKind::BackupToImage && app.final_error.is_some() {
+                    " [d] Delete Incomplete .wimg  [Enter] Main Menu  [q] Quit"
+                } else {
+                    " [Enter] Main Menu  [q] Quit"
+                }
+            }
         };
         Line::from(Span::styled(help, Style::default().fg(Color::Gray)))
     };

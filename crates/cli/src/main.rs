@@ -61,6 +61,10 @@ enum Commands {
         /// Create and launch a safe virtual disk demo environment in ./demo_disks
         #[arg(long)]
         demo: bool,
+
+        /// Force full-screen / maximized console window (enabled automatically in WinRE boot)
+        #[arg(long)]
+        fullscreen: bool,
     },
 
     /// List detected disks and their partition tables
@@ -197,6 +201,16 @@ enum Commands {
         image: PathBuf,
     },
 
+    /// Delete an unwanted or incomplete .wimg backup image file to reclaim space
+    Delete {
+        /// Path to the .wimg image file to delete
+        image: PathBuf,
+
+        /// Skip interactive YES confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Create safe synthetic virtual disks (32 MiB GPT OS + 64 MiB blank M.2) for testing
     DemoInit {
         /// Output directory for virtual disks
@@ -209,8 +223,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None => tui::run_tui(None, false),
-        Some(Commands::Tui { mock_dir, demo }) => tui::run_tui(mock_dir, demo),
+        None => tui::run_tui(None, false, false),
+        Some(Commands::Tui {
+            mock_dir,
+            demo,
+            fullscreen,
+        }) => tui::run_tui(mock_dir, demo, fullscreen),
         Some(Commands::List { mock_dir }) => cmd_list(mock_dir.as_deref()),
         Some(Commands::UsbList { mock_dir }) => cmd_usb_list(mock_dir.as_deref()),
         Some(Commands::MakeUsb {
@@ -262,6 +280,7 @@ fn main() -> Result<()> {
             yes,
         ),
         Some(Commands::Verify { image }) => cmd_verify(&image),
+        Some(Commands::Delete { image, yes }) => cmd_delete(&image, yes),
         Some(Commands::DemoInit { dir }) => cmd_demo_init(&dir),
     }
 }
@@ -635,6 +654,38 @@ fn cmd_verify(image: &Path) -> Result<()> {
     })?;
     pb.finish_with_message("Verification passed");
     print_report(&report);
+    Ok(())
+}
+
+fn cmd_delete(image: &Path, yes: bool) -> Result<()> {
+    if !image.exists() {
+        bail!("Image file not found: {}", image.display());
+    }
+    let is_wimg = image
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wimg"));
+    if !is_wimg {
+        bail!(
+            "Refusing to delete non-.wimg file for safety: {}",
+            image.display()
+        );
+    }
+    let size = fs::metadata(image)?.len();
+    if !yes {
+        println!(
+            "Delete backup image: {} ({})",
+            image.display(),
+            format_bytes(size)
+        );
+        confirm_destructive(&image.display().to_string())?;
+    }
+    fs::remove_file(image).with_context(|| format!("deleting {}", image.display()))?;
+    println!(
+        "✔ Deleted {} (freed {})",
+        image.display(),
+        format_bytes(size)
+    );
     Ok(())
 }
 
